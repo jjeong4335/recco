@@ -1,0 +1,4 @@
+Flask==3.0.3
+PyMySQL==1.1.1
+cryptography==43.0.3   # required for MySQL 8 default auth (caching_sha2_password)
+requests==2.32.3       # TMDB poster lookups

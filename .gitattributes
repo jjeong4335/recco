@@ -1,0 +1,2 @@
+# Force LF line endings for SQL/scripts, even for team members on Windows
+* text=auto eol=lf

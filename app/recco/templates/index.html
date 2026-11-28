@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% from "_movies.html" import movie_row, tmdb_attribution %}
+{% block title %}Recco - Browse movies{% endblock %}
+{% block body_class %}browse{% endblock %}
+{% block main_class %}browse-main{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='carousel.css') }}">
+<style>
+  .hero { padding: 0 3rem 1rem; }
+  .hero h1 { margin: 0 0 .25rem; font-size: 2rem; color: #fff; }
+  .hero p { margin: 0; color: #b3b3b3; }
+  @media (max-width: 600px) { .hero { padding-left: 1rem; padding-right: 1rem; } }
+</style>
+{% endblock %}
+
+{% block content %}
+  <section class="hero">
+    <h1>Find your next movie</h1>
+    <p>Browse curated rows of movies rated by the Recco community.
+      {% if not current_user %}<a href="{{ url_for('auth.register') }}" style="color:#fff">Sign up</a> to get personal recommendations.{% endif %}</p>
+  </section>
+
+  {% if continue_row %}{{ movie_row(continue_row, actions="continue") }}{% endif %}
+
+  {% for row in collections %}
+    {{ movie_row(row) }}
+  {% else %}
+    <p class="empty">No movies yet. Start the loader to import MovieLens.</p>
+  {% endfor %}
+
+  {{ tmdb_attribution() }}
+  <script src="{{ url_for('static', filename='carousel.js') }}"></script>
+  {% if current_user %}
+  <script>
+    // Coming back with the Back button can show a cached copy of this page;
+    // reload it so Continue Watching, the watchlist marks and hidden movies are current.
+    window.addEventListener("pageshow", function (e) { if (e.persisted) location.reload(); });
+  </script>
+  {% endif %}
+{% endblock %}

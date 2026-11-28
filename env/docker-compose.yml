@@ -1,0 +1,124 @@
+name: recco
+
+# Run from the repo root: docker compose -f env/docker-compose.yml up -d --build
+# Every value has a default, so it works without a .env file.
+# Put only the values you want to change in env/.env to override them (see env/.env.example; .env is optional).
+# Relative paths below are relative to env/, where this file lives.
+
+x-db-env: &db-env
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-recco}
+  MYSQL_USER: ${MYSQL_USER:-recco}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-reccopass}
+
+services:
+  db:
+    image: mysql:8.0
+    container_name: recco-db
+    restart: unless-stopped
+    environment:
+      <<: *db-env
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+      - --local-infile=1
+    ports:
+      - "${DB_HOST_PORT:-3307}:3306"   # avoid clashing with a local MySQL on 3306
+    volumes:
+      - db_data:/var/lib/mysql                       # persistent data
+      - ../db/init:/docker-entrypoint-initdb.d:ro     # schema/seed, run once on first start
+      # MovieLens CSVs. Mounting them :ro at /var/lib/mysql-files makes the MySQL entrypoint's chown fail
+      # and the container dies, so they are mounted at /data and read with LOAD DATA LOCAL INFILE.
+      - ../data:/data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # One-shot job: download MovieLens ml-latest-small, load it into the DB, and exit.
+  # Exits right away if already imported; skipped when LOAD_MOVIELENS=false (sample data only).
+  # Re-run: docker compose -f env/docker-compose.yml run --rm loader
+  loader:
+    build: ../app
+    image: recco-app
+    container_name: recco-loader
+    restart: "no"
+    command: ["flask", "import-movielens"]
+    environment:
+      <<: *db-env
+      DB_HOST: db
+      DB_PORT: 3306
+      LOAD_MOVIELENS: ${LOAD_MOVIELENS:-true}
+    volumes:
+      - ../app:/app
+      - ../db/import:/import:ro          # movielens.sql
+      - ../data:/data:ro                 # CSVs here are used instead of downloading
+      - movielens_cache:/cache           # keeps downloaded CSVs (no host folder permission issues)
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # One-shot job: fill movies.poster_url (and empty runtime) from the TMDB API, then exit.
+  # The app does not wait for it. Skipped without TMDB_API_KEY; it only looks up movies still missing data,
+  # so a stopped run continues next time. Manual run: docker compose -f env/docker-compose.yml run --rm posters
+  posters:
+    build: ../app
+    image: recco-app
+    container_name: recco-posters
+    restart: "no"
+    command: ["flask", "fetch-posters"]
+    environment:
+      <<: *db-env
+      DB_HOST: db
+      DB_PORT: 3306
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+    volumes:
+      - ../app:/app
+    depends_on:
+      loader:
+        condition: service_completed_successfully
+
+  app:
+    build: ../app
+    image: recco-app
+    container_name: recco-app
+    restart: unless-stopped
+    environment:
+      <<: *db-env
+      DB_HOST: db
+      DB_PORT: 3306
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:-dev-secret}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@recco.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin1234}
+    ports:
+      - "${APP_HOST_PORT:-5001}:5000"   # macOS AirPlay Receiver occupies 5000
+    volumes:
+      - ../app:/app        # auto-reload on code changes
+      - ../data:/data:ro   # MovieLens CSVs (used by the app's import)
+      - ../db/init:/db-init:ro   # tests (tests/support.py) read the schema file to build recco_test
+    depends_on:
+      db:
+        condition: service_healthy
+      loader:
+        condition: service_completed_successfully   # start the app after the import finishes
+
+  adminer:
+    image: adminer:latest
+    container_name: recco-adminer
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    ports:
+      - "${ADMINER_HOST_PORT:-8081}:8080"
+    depends_on:
+      - db
+
+volumes:
+  db_data:
+  movielens_cache:
