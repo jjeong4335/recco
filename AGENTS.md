@@ -1,8 +1,8 @@
 # Recco — context for AI coding agents
 
-Read this file before doing any task in this repo. It is the shared context for every
-team member's AI agent (Claude Code reads it through `CLAUDE.md`; Codex, Cursor and other
-tools read `AGENTS.md` directly). Keep it accurate: if you change something described here,
+Read this file before doing any task in this repo. It is the shared context for any AI
+coding agent (Claude Code reads it through `CLAUDE.md`; Codex, Cursor and other tools read
+`AGENTS.md` directly). Keep it accurate: if you change something described here,
 update this file in the same commit.
 
 ## Project
@@ -30,18 +30,28 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/tmdb.py          `flask fetch-posters`: fill movies.poster_url / runtime from TMDB
   recco/auth.py          /register, /login, /logout + `login_required` / `admin_required` / `load_current_user`
   recco/pages.py         /home (any signed-in user) and /admin (admin only) overview
-  recco/admin.py         admin sub-menu pages (`SECTIONS`): /admin/stats (+ `GET /api/admin/stats`) and the
-                         placeholder pages /admin/catalog, /admin/data, /admin/recommendations
+  recco/admin.py         admin sub-menu (`SECTIONS`) and /admin/stats (+ `GET /api/admin/stats`), incl. most-rated movies
+  recco/catalog.py       use case 10: /admin/catalog movies + genre tags (add/edit/delete; role check inside the SQL)
+  recco/data.py          use case 11: /admin/data MovieLens CSV upload/import (same script as the loader) + TMDB posters
+  recco/recommend.py     use cases 8 + 12: generate (Part 2 query 8) and serve (query 9) the stored genre / item_cf
+                         (co-like) / co_watch / popular lists; rows on `/` and `/home`, POST /recommendations/refresh,
+                         GET /api/recommendations, /admin/recommendations (regenerate everyone or one user, preview
+                         without stamping); lists older than 24 h regenerate on the next visit.
+                         Rules: docs/recommendations.md; item-to-item: docs/item-to-item.md
   recco/templates/admin/ admin pages; `_layout.html` draws the sub-menu (+ static/admin.css, static/admin-charts.js)
   recco/templates/       Jinja pages; `base.html` holds the role-aware navigation
   recco/movies.py        `GET /api/movies` JSON API (title search + pagination, incl. poster_url); its SQL lives here
   recco/browse.py        public landing page `/` rows + `GET /api/collections`; rows are the COLLECTIONS list;
                          Continue Watching row (query (3)) for `/` and `/home` + `GET /api/continue-watching`
-  recco/search.py        title search: `/search` page, `/search/results` (live-update HTML fragment), `GET /api/search`
+                         use case 9: Trending This Week (query (4)) on `/` + `GET /api/trending`;
+                         top rated per genre (query (5)) on `/top-rated` + `GET /api/top-rated`
+  recco/search.py        title search (+ genre, minimum rating, release-year range filters): `/search` page,
+                         `/search/results` (live-update HTML fragment), `GET /api/search`
   recco/watch.py         watch page `/movies/<id>` (simulated player) + movie / reviews / rating / progress JSON API
   recco/lists.py         watchlist + hidden movies JSON API (`/api/watchlist`, `/api/hidden`); `my_list_ids()` Jinja global
   recco/templates/_movies.html  shared `movie_row` carousel macro (+ static/carousel.css, static/carousel.js)
   tests/                 unittest tests (read-only against the running DB), see "Running and verifying"
+db/migrations/           ALTERs that bring an EXISTING volume up to db/init (instead of down -v); see below
 db/init/                 SQL run automatically ONLY when the DB volume is empty
   01_schema.sql          10 tables (source of truth for the schema)
   02_sample_data.sql     hand-crafted sample data incl. demo accounts
@@ -56,7 +66,7 @@ part2/                   Part 2 deliverables: report, diagrams, submitted SQL �
   From now on edit the root copies. **Do not edit anything under `part2/`**; it is the record
   of what was submitted. `part2/report/report.md` is the best explanation of the design.
 - `.gitignore` / `.gitattributes` stay at the repo root (git only reads them there).
-  `.gitattributes` forces LF line endings (team members use Windows and macOS).
+  `.gitattributes` forces LF line endings (so the repo works the same on Windows and macOS).
 
 ## Running and verifying
 
@@ -82,6 +92,9 @@ docker compose -f env/docker-compose.yml down -v && docker compose -f env/docker
   Only `requirements.txt` or `Dockerfile` changes need `--build`.
 - **After any change in `db/init/` or `db/import/`, reset the volume (`down -v`, then `up -d`).** Init scripts
   never re-run on an existing volume. Tell the user that their local data will be wiped.
+  When a schema change has a file in `db/migrations/`, running it on the existing DB is the alternative
+  that keeps the data (`... exec -T db mysql -urecco -preccopass recco < db/migrations/<file>.sql`);
+  `001_co_watch_strategy.sql` adds the `co_watch` strategy.
 - Regression test for the schema and queries, on a **fresh, sample-only** DB (it inserts rows,
   so a second run fails on purpose):
   ```bash
@@ -145,8 +158,10 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 `time_zone = '+00:00'` on every connection. In Python use `datetime.now(timezone.utc)`.
 
 **recommendations**
-- A *list* = (user_id, strategy, seed_movie_id, generated_at). strategy ∈ `popular`, `genre`, `item_cf`.
-- `seed_movie_id` is set **only** for `item_cf` ("Because you liked X"), and never equals `movie_id`.
+- A *list* = (user_id, strategy, seed_movie_id, generated_at). strategy ∈ `popular`, `genre`, `item_cf`,
+  `co_watch`. The strategy is the flag between the two item-to-item kinds: `item_cf` = co-like
+  ("Because you liked X"), `co_watch` = co-watch ("Because you watched X").
+- `seed_movie_id` is set **only** for `item_cf` and `co_watch`, and never equals `movie_id`.
 - Column is `rec_rank`, not `rank`, because `RANK` is a reserved word in MySQL 8.
 - `seed_key = COALESCE(seed_movie_id, 0)` is a **VIRTUAL** generated column. It exists because
   UNIQUE treats NULLs as distinct. It cannot be STORED because `seed_movie_id`'s FK is CASCADE.
@@ -156,10 +171,13 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 
 ## Business rules the queries implement (see `sql/03_queries.sql`)
 
-- **Liked** = score >= 4.0. **Top-rated / genre picks** need at least 3 ratings per movie.
+- **Liked** = score >= 4.0. **Top-rated charts** need at least 3 ratings per movie; **genre picks** need 30 (`MIN_RATINGS`, see docs/recommendations.md).
 - **Trending** = views in the last 7 days, ranked by distinct viewers, then total views.
 - **Continue watching** = the latest view event per movie has progress < 90.
-- Personal recommendations (`genre`, `item_cf`) exclude movies the user rated, finished (>= 90),
+- **Item-to-item** = cosine similarity of two movies' user sets, `co / SQRT(|X| * |Y|)`, with at least
+  `MIN_CO_USERS` (5) users in common. co-like sets = users who rated the movie 4.0+; co-watch sets =
+  users who rated it at any score or played it to `WATCHED_PROGRESS` (50) percent.
+- Personal recommendations (`genre`, `item_cf`, `co_watch`) exclude movies the user rated, finished (>= 90),
   hid, or saw in another personal list in the last 24 hours.
 - **24-hour rule**: counted from the first `shown_at`. Refreshing a page shows the same list.
   `popular` charts are exempt in both directions.
@@ -269,16 +287,16 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 - TMDB terms: show "This product uses the TMDB API but is not endorsed or certified by TMDB."
   somewhere in the web UI once posters are displayed.
 
-## Open questions (ask the team, do not decide silently)
+## Design decisions
 
-- movie_genres → genres FK: the proposal's "Key decisions" say RESTRICT (implemented), but its
-  table says CASCADE. Pending team confirmation (see PR #5).
-- MovieLens duplicate title/year rows are merged (implemented). Confirm the team agrees.
+- movie_genres → genres FK is RESTRICT: a genre still used by a movie cannot be deleted
+  (the admin catalogue reports it as a form error).
+- MovieLens duplicate title/year rows are merged into the lowest movieId.
 
 ## Git workflow
 
-- Branch from the latest `origin/main` (`feature/...`, `fix/...`, `setup/...`), open a PR into
-  `main`, and let a teammate review. Do not push directly to `main`.
+- Branch from the latest `origin/main` (`feature/...`, `fix/...`, `setup/...`) and open a PR
+  into `main`.
 - Write commit messages in English, imperative mood ("Add watchlist page").
 - Never commit `env/.env`, CSVs in `data/`, `.DS_Store`, or zip archives.
 - If a step was not verified (e.g. Docker was not running), say so in the PR.

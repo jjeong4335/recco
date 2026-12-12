@@ -94,6 +94,7 @@ class SearchApiTest(unittest.TestCase):
         body = self.api(q="a")
         self.assertEqual(body["matches"], [])
         self.assertEqual(body["fill"], [])
+        self.assertFalse(body["browse"])
 
     def test_fill_uses_genres_of_best_match_and_is_top_rated(self):
         body = self.api(q=self.movie["title"])
@@ -137,9 +138,72 @@ class SearchApiTest(unittest.TestCase):
 
     def test_bad_filter_values_are_ignored(self):
         body = self.api(q="ab", genre="999999", min_rating="7")
-        self.assertEqual(body["query"], {"q": "ab", "genre": None, "min_rating": None})
+        self.assertEqual(body["query"], {"q": "ab", "genre": None, "min_rating": None,
+                                         "year_from": None, "year_to": None})
         body = self.api(q="ab", genre="x; DROP TABLE movies", min_rating="abc")
         self.assertEqual(body["query"]["genre"], None)
+
+    def test_release_year_filter_applies_to_matches_and_fill(self):
+        years = self.sql_one_year()
+        lo, hi = years - 5, years + 5
+        body = self.api(q=self.movie["title"], year_from=lo, year_to=hi)
+        self.assertEqual((body["query"]["year_from"], body["query"]["year_to"]), (lo, hi))
+        self.assertIn(self.movie["movie_id"], [m["movie_id"] for m in body["matches"]])
+        for m in self.all_movies(body):
+            self.assertIsNotNone(m["release_year"], m["title"])
+            self.assertTrue(lo <= m["release_year"] <= hi, m["title"])
+
+    def test_release_year_filter_one_sided_and_excluding(self):
+        year = self.sql_one_year()
+        body = self.api(q=self.movie["title"], year_from=year + 1)
+        self.assertNotIn(self.movie["movie_id"], [m["movie_id"] for m in self.all_movies(body)])
+        for m in self.all_movies(body):
+            self.assertGreaterEqual(m["release_year"], year + 1, m["title"])
+        body = self.api(q=self.movie["title"], year_to=year)
+        self.assertEqual(body["query"]["year_from"], None)
+        for m in self.all_movies(body):
+            self.assertLessEqual(m["release_year"], year, m["title"])
+
+    def test_release_year_bad_values_and_reversed_range(self):
+        body = self.api(q="ab", year_from="1500", year_to="abc")
+        self.assertEqual((body["query"]["year_from"], body["query"]["year_to"]), (None, None))
+        body = self.api(q="ab", year_from="2010", year_to="1990")      # swapped, not rejected
+        self.assertEqual((body["query"]["year_from"], body["query"]["year_to"]), (1990, 2010))
+
+    def test_filters_without_a_title_browse_most_rated_first(self):
+        gid = self.movie["genre_id"]
+        body = self.api(genre=gid)
+        self.assertTrue(body["browse"])
+        self.assertEqual(body["fill"], [])
+        self.assertTrue(0 < len(body["matches"]) <= search.MAX_RESULTS)
+        counts = [m["rating_count"] for m in body["matches"]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        for m in body["matches"]:
+            rows = self.sql_all("SELECT 1 FROM movie_genres WHERE movie_id = %(m)s AND genre_id = %(g)s",
+                                {"m": m["movie_id"], "g": gid})
+            self.assertTrue(rows, m["title"])
+        year = self.sql_one_year()
+        body = self.api(year_from=year, year_to=year)
+        self.assertIn(self.movie["movie_id"], [m["movie_id"] for m in body["matches"]])
+        self.assertTrue(all(m["release_year"] == year for m in body["matches"]))
+        body = self.api(min_rating="4.5", q="a")                # 1 letter: still filter-only browse
+        self.assertTrue(body["browse"])
+        self.assertTrue(all(m["avg_score"] >= 4.5 for m in body["matches"]))
+
+    def test_no_title_and_no_filter_shows_nothing(self):
+        body = self.api()
+        self.assertEqual((body["matches"], body["browse"]), ([], False))
+        html = self.client.get("/search").get_data(as_text=True)
+        self.assertIn("or pick a genre", html)
+        html = self.client.get("/search?genre=%d" % self.movie["genre_id"]).get_data(as_text=True)
+        self.assertIn("Movies matching your filters", html)
+
+    def sql_one_year(self):
+        rows = self.sql_all("SELECT release_year FROM movies WHERE movie_id = %(m)s",
+                            {"m": self.movie["movie_id"]})
+        if rows[0]["release_year"] is None:
+            self.skipTest("test movie has no release year")
+        return rows[0]["release_year"]
 
     def test_like_wildcards_are_literal(self):
         for m in self.api(q="%%%%")["matches"]:
@@ -165,6 +229,8 @@ class SearchPagesTest(unittest.TestCase):
         self.assertIn('value="the"', html)
         self.assertIn('name="genre"', html)
         self.assertIn('name="min_rating"', html)
+        self.assertIn('name="year_from"', html)
+        self.assertIn('name="year_to"', html)
         self.assertIn('Results for &#34;the&#34;', html)
 
     def test_fragment_is_only_the_results(self):

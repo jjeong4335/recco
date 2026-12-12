@@ -1,8 +1,8 @@
 name: recco
 
 # Run from the repo root: docker compose -f env/docker-compose.yml up -d --build
-# Every value has a default, so it works without a .env file.
-# Put only the values you want to change in env/.env to override them (see env/.env.example; .env is optional).
+# Every value has a default, so this works without a .env file.
+# Put only the values you want to change in env/.env (see env/.env.example; .env is optional).
 # Relative paths below are relative to env/, where this file lives.
 
 x-db-env: &db-env
@@ -40,7 +40,7 @@ services:
       start_period: 30s
 
   # One-shot job: download MovieLens ml-latest-small, load it into the DB, and exit.
-  # Exits right away if already imported; skipped when LOAD_MOVIELENS=false (sample data only).
+  # Exits at once if already imported; skipped when LOAD_MOVIELENS=false (sample data only).
   # Re-run: docker compose -f env/docker-compose.yml run --rm loader
   loader:
     build: ../app
@@ -57,14 +57,14 @@ services:
       - ../app:/app
       - ../db/import:/import:ro          # movielens.sql
       - ../data:/data:ro                 # CSVs here are used instead of downloading
-      - movielens_cache:/cache           # keeps downloaded CSVs (no host folder permission issues)
+      - movielens_cache:/cache           # keeps the downloaded CSVs (no host-folder permission issues)
     depends_on:
       db:
         condition: service_healthy
 
-  # One-shot job: fill movies.poster_url (and empty runtime) from the TMDB API, then exit.
-  # The app does not wait for it. Skipped without TMDB_API_KEY; it only looks up movies still missing data,
-  # so a stopped run continues next time. Manual run: docker compose -f env/docker-compose.yml run --rm posters
+  # One-shot job: fill movies.poster_url (and empty runtimes) from the TMDB API, then exit.
+  # The app does not wait for it. Skipped without TMDB_API_KEY; it only looks up movies still empty,
+  # so a stopped run resumes next time. Manual run: docker compose -f env/docker-compose.yml run --rm posters
   posters:
     build: ../app
     image: recco-app
@@ -97,11 +97,12 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@recco.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin1234}
     ports:
-      - "${APP_HOST_PORT:-5001}:5000"   # macOS AirPlay Receiver occupies 5000
+      - "${APP_HOST_PORT:-5001}:5000"   # macOS AirPlay Receiver uses port 5000
     volumes:
-      - ../app:/app        # auto-reload on code changes
-      - ../data:/data:ro   # MovieLens CSVs (used by the app's import)
-      - ../db/init:/db-init:ro   # tests (tests/support.py) read the schema file to build recco_test
+      - ../app:/app        # live reload on code changes
+      - ../data:/data:ro   # MovieLens CSVs (used when the app imports)
+      - ../db/import:/import:ro   # movielens.sql, used by the admin data-loading page (/admin/data)
+      - ../db/init:/db-init:ro   # tests/support.py builds recco_test from the schema file
     depends_on:
       db:
         condition: service_healthy

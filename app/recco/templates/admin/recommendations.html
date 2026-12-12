@@ -1,0 +1,92 @@
+{# Use case 12: status of the stored lists and "regenerate for every user". #}
+{% extends "admin/_layout.html" %}
+{% block title %}Recommendations - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <h1>Recommendations</h1>
+    <p>Every user has four kinds of stored, ranked lists; the <code>strategy</code> column tells them apart.
+      Regenerating appends a new list per user and strategy; the newest one is what users see. Lists also
+      regenerate by themselves when a user opens the site and their newest run is missing or older than
+      {{ stale_hours }} hours.</p>
+  </header>
+
+  <h2 class="section-title">Strategies</h2>
+  <section class="panel">
+    <table class="data">
+      <thead><tr><th>Strategy</th><th>How it is ranked (in SQL)</th><th class="n">Users</th><th class="n">Lists</th>
+        <th class="n">Rows</th><th class="n">Rows shown</th><th>Last generated (UTC)</th></tr></thead>
+      <tbody>
+        {% set rules = {
+          'genre': 'Unseen movies in the user\'s favourite genres and the genres of movies they rated ' ~ liked ~ ' or higher; best average first (at least ' ~ min_ratings ~ ' ratings). 24-hour rule applies.',
+          'item_cf': 'Co-like, "Because you liked X", for the user\'s ' ~ seeds ~ ' most recent movies rated ' ~ liked ~ '+: cosine similarity of the two movies\' sets of fans (rated ' ~ liked ~ '+), at least ' ~ min_co ~ ' fans in common. 24-hour rule applies.',
+          'co_watch': 'Co-watch, "Because you watched X", for the user\'s ' ~ watch_seeds ~ ' most recently watched movies: cosine similarity of the sets of people who watched each movie (rated it at any score, or played ' ~ watched_progress ~ '%+), at least ' ~ min_co ~ ' in common. 24-hour rule applies.',
+          'popular': 'This week\'s most-watched movies (distinct viewers), minus what the user has seen. A chart: no 24-hour rule.'} %}
+        {% set by_strategy = {} %}
+        {% for s in status %}{% set _ = by_strategy.update({s.strategy: s}) %}{% endfor %}
+        {% for key in ('genre', 'item_cf', 'co_watch', 'popular') %}
+          {% set s = by_strategy.get(key) %}
+          <tr>
+            <td><strong>{{ key }}</strong></td>
+            <td class="note">{{ rules[key] }}</td>
+            <td class="n">{{ s.users if s else 0 }}</td>
+            <td class="n">{{ s.lists if s else 0 }}</td>
+            <td class="n">{{ s.rows_stored if s else 0 }}</td>
+            <td class="n">{{ s.rows_shown if s else 0 }}</td>
+            <td>{{ s.last_generated if s else 'never' }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <h2 class="section-title">One user</h2>
+  <section class="panel">
+    <form method="get" class="form-actions" action="{{ url_for('recommend.admin_page') }}#preview">
+      <label class="note">User
+        <select name="preview">
+          {% for u in app_users %}
+            <option value="{{ u.user_id }}" {% if preview_user and u.user_id == preview_user.user_id %}selected{% endif %}>{{ u.username }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit" class="btn">Preview</button>
+    </form>
+    {% if preview_user %}
+      <h3 id="preview">What {{ preview_user.username }} would see now <span class="note">preview: nothing is generated or marked as shown</span></h3>
+      {% for row in preview %}
+        <h4>{{ row.title }} <span class="note">{{ row.strategy }}</span></h4>
+        <table class="data">
+          <thead><tr><th class="n">#</th><th>Movie</th><th class="n">Score</th><th class="n">Avg &#9733;</th></tr></thead>
+          <tbody>
+            {% for m in row.movies %}
+              <tr><td class="n">{{ m.rank }}</td>
+                <td><a href="{{ url_for('watch.watch_page', movie_id=m.movie_id) }}">{{ m.title }}</a>{% if m.release_year %} ({{ m.release_year }}){% endif %}</td>
+                <td class="n">{{ '%g' | format(m.score) }}</td>
+                <td class="n">{{ '%.2f' | format(m.avg_score) if m.avg_score is not none else '-' }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="note">No list to show yet. It is generated when {{ preview_user.username }} next opens the site,
+          or regenerate it here.</p>
+      {% endfor %}
+      <form method="post" class="form-actions">
+        <input type="hidden" name="user_id" value="{{ preview_user.user_id }}">
+        <button type="submit" class="btn primary">Regenerate {{ preview_user.username }}'s lists</button>
+      </form>
+    {% endif %}
+  </section>
+
+  <h2 class="section-title">Regenerate</h2>
+  <section class="panel">
+    <p class="note">Recomputes all four strategies (up to {{ list_size }} movies per list) for every user who can
+      sign in ({{ users.can_sign_in }} of {{ users.all }} users) and stores each result as a new ranked list. Each
+      user is committed separately. Imported MovieLens raters cannot sign in, so their lists are never shown;
+      include them only if you need their lists too (on the full data this takes a few minutes).</p>
+    <form method="post" class="form-actions">
+      <label class="note"><input type="checkbox" name="include_imported" value="1"> Also the
+        {{ users.all - users.can_sign_in }} imported MovieLens raters</label>
+      <button type="submit" class="btn primary">Regenerate for every user</button>
+    </form>
+  </section>
+{% endblock %}
